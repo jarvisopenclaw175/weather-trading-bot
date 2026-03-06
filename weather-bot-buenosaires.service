@@ -1,0 +1,15 @@
+[Unit]
+Description=Polymarket Weather Trading Bot — Buenos Aires
+After=network.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/trading-bot/weather-trading-bot
+ExecStart=/usr/bin/python3 weather_trading_bot_buenosaires.py --dry-run
+Restart=on-failure
+RestartSec=60
+StandardOutput=append:/home/pi/trading-bot/weather-trading-bot/buenosaires_bot.log
+StandardError=append:/home/pi/trading-bot/weather-trading-bot/buenosaires_bot.log
+
+[Install]
+WantedBy=multi-user.target

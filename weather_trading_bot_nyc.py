@@ -14,6 +14,7 @@ Architecture:
 - ProbabilityEngine: converts point forecasts into bucket probabilities
 - PolymarketClient: interacts with CLOB API for pricing + order placement
 - TradingEngine: orchestrates edge detection and order management
+- PaperTradeLogger: records every analysis cycle to SQLite (paper_trading.db)
 - Main loop: runs on configurable schedule (default: every 30 min)
 
 Requirements:
@@ -21,13 +22,13 @@ Requirements:
 
 Usage:
     # Dry run (no real orders):
-    python weather_trading_bot.py --dry-run
+    python weather_trading_bot_nyc.py --dry-run
 
     # Live trading:
-    python weather_trading_bot.py
+    python weather_trading_bot_nyc.py
 
     # Single analysis (no loop):
-    python weather_trading_bot.py --once
+    python weather_trading_bot_nyc.py --once
 """
 
 import os
@@ -35,12 +36,14 @@ import json
 import time
 import logging
 import argparse
+import sqlite3
 import requests
 import numpy as np
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Optional
 from scipy.stats import norm
+from dotenv import load_dotenv
 
 # ─────────────────────────────────────────────
 # Configuration
@@ -54,10 +57,16 @@ class BotConfig:
     clob_host: str = "https://clob.polymarket.com"
     gamma_host: str = "https://gamma-api.polymarket.com"
     chain_id: int = 137  # Polygon
+    polymarket_api_key: str = ""
+    polymarket_api_secret: str = ""
+    polymarket_api_passphrase: str = ""
+    polymarket_private_key: str = ""
+    polymarket_signature_type: int = 1
+    polymarket_funder: str = ""
 
     # --- Weather APIs ---
-    # Open-Meteo is free, no key needed
-    # NWS is free, no key needed
+    # Open-Meteo is free, no API key
+    # NWS is free, no API key
     # AccuWeather requires a free API key (50 calls/day on free tier)
     accuweather_api_key: str = ""
     openweathermap_api_key: str = ""
@@ -68,8 +77,8 @@ class BotConfig:
 
     # --- Trading parameters ---
     min_edge_cents: float = 4.0        # Minimum edge (in cents) to place a trade
-    max_position_per_bucket: float = 50.0  # Max $ to risk on any single bucket
-    max_total_exposure: float = 200.0  # Max $ across all positions
+    max_position_per_bucket: float = 20.0  # Max $ to risk on any single bucket
+    max_total_exposure: float = 120.0  # Max $ across all positions
     min_yes_price: float = 0.03        # Don't buy Yes below 3 cents
     max_yes_price: float = 0.85        # Don't buy Yes above 85 cents
     min_no_price: float = 0.70         # Don't buy No below 70 cents
@@ -107,7 +116,8 @@ class TemperatureBucket:
     label: str           # e.g., "38-39°F"
     low_f: float         # Lower bound (inclusive)
     high_f: float        # Upper bound (inclusive)
-    token_id: str        # Polymarket token ID
+    token_id: str        # YES token ID
+    no_token_id: str     # NO token ID
     yes_price: float     # Current Yes price (0-1)
     no_price: float      # Current No price (0-1)
     volume: float        # Total volume traded
@@ -123,6 +133,138 @@ class TradeSignal:
     our_prob: float      # Our estimated probability
     market_prob: float   # Market implied probability
     token_id: str
+
+
+# ─────────────────────────────────────────────
+# Paper Trade Logger
+# ─────────────────────────────────────────────
+
+class PaperTradeLogger:
+    """
+    Records every bucket evaluated in each analysis cycle to a local SQLite
+    database (paper_trading.db).  Zero real-order logic lives here — this is
+    a pure append-only observation log.
+
+    Schema
+    ------
+    trade_cycles
+        id               INTEGER PRIMARY KEY
+        timestamp        TEXT     -- ISO-8601 UTC
+        target_date      TEXT     -- YYYY-MM-DD
+        market_question  TEXT
+        bucket_label     TEXT
+        our_probability  REAL     -- our model's P(yes)
+        market_probability REAL   -- market implied P(yes)
+        edge_cents       REAL     -- (our_p - market_p) * 100
+        side             TEXT     -- BUY_YES / BUY_NO / NO_SIGNAL
+        would_have_traded INTEGER -- 1 if a signal was generated, 0 otherwise
+        limit_price      REAL     -- proposed limit price (NULL if NO_SIGNAL)
+        size_dollars     REAL     -- proposed size in USD (NULL if NO_SIGNAL)
+    """
+
+    DB_FILE = "paper_trading.db"
+
+    CREATE_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS trade_cycles (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp           TEXT    NOT NULL,
+        target_date         TEXT    NOT NULL,
+        market_question     TEXT    NOT NULL,
+        bucket_label        TEXT    NOT NULL,
+        our_probability     REAL    NOT NULL,
+        market_probability  REAL    NOT NULL,
+        edge_cents          REAL    NOT NULL,
+        side                TEXT    NOT NULL,
+        would_have_traded   INTEGER NOT NULL,
+        limit_price         REAL,
+        size_dollars        REAL,
+        resolved_outcome     TEXT,
+        resolved_at          TEXT
+    );
+    """
+
+    INSERT_SQL = """
+    INSERT INTO trade_cycles (
+        timestamp, target_date, market_question, bucket_label,
+        our_probability, market_probability, edge_cents,
+        side, would_have_traded, limit_price, size_dollars
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    """
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or self.DB_FILE
+        self.logger = logging.getLogger("PaperTradeLogger")
+        self._init_db()
+
+    def _init_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(self.CREATE_TABLE_SQL)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(trade_cycles)").fetchall()}
+            if "resolved_outcome" not in cols:
+                conn.execute("ALTER TABLE trade_cycles ADD COLUMN resolved_outcome TEXT")
+            if "resolved_at" not in cols:
+                conn.execute("ALTER TABLE trade_cycles ADD COLUMN resolved_at TEXT")
+            conn.commit()
+        self.logger.info(f"Paper trade log: {self.db_path}")
+
+    def log_cycle(
+        self,
+        target_date: str,
+        market_question: str,
+        buckets: list[TemperatureBucket],
+        our_probs: dict[str, float],
+        signals: list[TradeSignal],
+    ):
+        """
+        Log one full market analysis cycle — every bucket gets one row.
+        Buckets that triggered a signal are marked would_have_traded=1.
+        """
+        timestamp = datetime.utcnow().isoformat()
+
+        # Build a lookup from bucket_label → signal (if any)
+        signal_map: dict[str, TradeSignal] = {s.bucket_label: s for s in signals}
+
+        rows = []
+        for bucket in buckets:
+            our_p = our_probs.get(bucket.label, 0.0)
+            market_p = bucket.yes_price
+            edge = (our_p - market_p) * 100
+
+            sig = signal_map.get(bucket.label)
+            if sig:
+                side = sig.side
+                would_have_traded = 1
+                limit_price = sig.limit_price
+                size_dollars = sig.size_dollars
+            else:
+                side = "NO_SIGNAL"
+                would_have_traded = 0
+                limit_price = None
+                size_dollars = None
+
+            rows.append((
+                timestamp,
+                target_date,
+                market_question,
+                bucket.label,
+                round(our_p, 6),
+                round(market_p, 6),
+                round(edge, 4),
+                side,
+                would_have_traded,
+                limit_price,
+                size_dollars,
+            ))
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany(self.INSERT_SQL, rows)
+            conn.commit()
+
+        traded_count = sum(1 for r in rows if r[8])  # would_have_traded column
+        self.logger.info(
+            f"Logged {len(rows)} buckets to {self.db_path} "
+            f"({traded_count} would-have-traded)"
+        )
 
 
 # ─────────────────────────────────────────────
@@ -380,36 +522,116 @@ class PolymarketClient:
     def __init__(self, config: BotConfig):
         self.config = config
         self.logger = logging.getLogger("PolymarketClient")
-        self.clob_client = None  # Initialized when trading
+        self.clob_client = None
 
-    def find_active_weather_markets(self) -> list[dict]:
-        """Search Gamma API for active NYC temperature markets."""
-        try:
-            url = f"{self.config.gamma_host}/markets"
-            params = {
-                "tag": "weather",
-                "active": "true",
-                "closed": "false",
-            }
-            resp = requests.get(url, params=params, timeout=15)
-            resp.raise_for_status()
-            markets = resp.json()
+        # Initialize credentialed CLOB client in live mode.
+        if not self.config.dry_run:
+            try:
+                from py_clob_client.client import ClobClient
+                from py_clob_client.clob_types import ApiCreds
 
-            # Filter for NYC temperature markets
-            nyc_markets = [
-                m for m in markets
-                if "nyc" in m.get("question", "").lower()
-                and "temperature" in m.get("question", "").lower()
-                and m.get("active", False)
-                and not m.get("closed", True)
-            ]
+                private_key = self.config.polymarket_private_key.strip()
+                if not private_key:
+                    self.logger.warning("POLYMARKET_PRIVATE_KEY missing; CLOB signing disabled")
+                    return
 
-            self.logger.info(f"Found {len(nyc_markets)} active NYC temperature markets")
-            return nyc_markets
+                funder = self.config.polymarket_funder.strip() or None
+                self.clob_client = ClobClient(
+                    self.config.clob_host,
+                    key=private_key,
+                    chain_id=self.config.chain_id,
+                    signature_type=self.config.polymarket_signature_type,
+                    funder=funder,
+                )
+                self.logger.info(
+                    f"CLOB signer={self.clob_client.get_address()} sig_type={self.config.polymarket_signature_type} "
+                    f"funder={funder or self.clob_client.get_address()}"
+                )
+                if self.config.polymarket_signature_type in (1, 2) and not funder:
+                    self.logger.warning('POLYMARKET_FUNDER not set; proxy wallets can fail with invalid signature')
 
-        except Exception as e:
-            self.logger.error(f"Market search failed: {e}")
-            return []
+                # Preferred path: derive active API creds from private key.
+                creds_obj = None
+                try:
+                    creds_obj = self.clob_client.create_or_derive_api_creds()
+                    self.logger.info("CLOB creds derived from private key")
+                except Exception as derive_err:
+                    self.logger.warning(f"CLOB derive creds failed, falling back to env: {derive_err}")
+                    api_key = self.config.polymarket_api_key.strip()
+                    api_secret = self.config.polymarket_api_secret.strip()
+                    api_passphrase = self.config.polymarket_api_passphrase.strip()
+                    if api_key and api_secret and api_passphrase:
+                        creds_obj = ApiCreds(
+                            api_key=api_key,
+                            api_secret=api_secret,
+                            api_passphrase=api_passphrase,
+                        )
+
+                if creds_obj is not None:
+                    self.clob_client.set_api_creds(creds_obj)
+                else:
+                    self.logger.warning("No valid CLOB creds available; authenticated requests may fail")
+
+            except Exception as e:
+                self.logger.warning(f"CLOB client init failed: {e}")
+
+    def find_active_weather_markets(self, target_date):
+        """
+        Find active NYC temperature markets using exact slug lookup on the
+        /events endpoint.  Probes target date +-2 days as fallback.
+
+        target_date must be a datetime object.
+        Returns a flat list of individual bucket-market dicts, each annotated
+        with event_slug and event_title so the caller doesn't need a second
+        round-trip.
+        """
+        from datetime import timedelta
+
+        def build_slug(date):
+            month = date.strftime("%B").lower()
+            day = str(date.day)  # no leading zero
+            year = date.strftime("%Y")
+            return f"highest-temperature-in-nyc-on-{month}-{day}-{year}"
+
+        queried_slugs = set()
+        collected_slugs = set()
+        markets = []
+
+        offsets = [0, 1, -1, 2, -2]
+        for offset in offsets:
+            probe_date = target_date + timedelta(days=offset)
+            slug = build_slug(probe_date)
+
+            if slug in queried_slugs:
+                continue
+            queried_slugs.add(slug)
+
+            try:
+                url = f"https://gamma-api.polymarket.com/events?slug={slug}"
+                response = requests.get(url, timeout=10)
+                response.raise_for_status()
+                events = response.json()
+
+                for event in events:
+                    event_slug = event.get("slug", "")
+                    if event_slug in collected_slugs:
+                        continue
+                    collected_slugs.add(event_slug)
+
+                    # Flatten nested bucket markets, tagging each with event metadata
+                    nested_markets = event.get("markets", [])
+                    for market in nested_markets:
+                        market["event_slug"] = event_slug
+                        market["event_title"] = event.get("title", event.get("question", "Unknown"))
+                        markets.append(market)
+
+            except Exception as e:
+                self.logger.warning(f"Slug probe failed for {slug}: {e}")
+                continue
+
+        self.logger.info(f"Found {len(markets)} active NYC temperature markets")
+        return markets
+
 
     def get_market_buckets(self, event_slug: str) -> list[TemperatureBucket]:
         """Fetch the full set of outcome buckets and current prices for a market."""
@@ -430,7 +652,14 @@ class PolymarketClient:
 
             for market in event.get("markets", []):
                 label = market.get("groupItemTitle", market.get("question", ""))
-                token_id = market.get("clobTokenIds", ["", ""])[0]  # Yes token
+                token_ids = market.get("clobTokenIds", ["", ""]) or ["", ""]
+                if isinstance(token_ids, str):
+                    try:
+                        token_ids = json.loads(token_ids)
+                    except Exception:
+                        token_ids = ["", ""]
+                yes_token_id = str(token_ids[0]) if len(token_ids) > 0 else ""
+                no_token_id = str(token_ids[1]) if len(token_ids) > 1 else ""
 
                 # Parse temperature range from label
                 low_f, high_f = self._parse_bucket_label(label)
@@ -438,15 +667,23 @@ class PolymarketClient:
                     continue
 
                 # Get current price from CLOB
-                yes_price = float(market.get("outcomePrices", "[0.5,0.5]")
-                                   .strip("[]").split(",")[0])
+                raw_price = market.get("outcomePrices", "[0.5,0.5]")
+                if isinstance(raw_price, str):
+                    try:
+                        price_arr = json.loads(raw_price)
+                    except Exception:
+                        price_arr = [raw_price]
+                else:
+                    price_arr = raw_price
+                yes_price = float(price_arr[0]) if price_arr else 0.5
                 no_price = 1.0 - yes_price
 
                 buckets.append(TemperatureBucket(
                     label=label,
                     low_f=low_f,
                     high_f=high_f,
-                    token_id=token_id,
+                    token_id=yes_token_id,
+                    no_token_id=no_token_id,
                     yes_price=yes_price,
                     no_price=no_price,
                     volume=float(market.get("volume", 0)),
@@ -477,9 +714,6 @@ class PolymarketClient:
         """
         Place a limit order via the CLOB API.
         Returns order ID if successful, None otherwise.
-
-        NOTE: This requires py-clob-client with valid credentials.
-        In production, initialize self.clob_client in __init__.
         """
         if self.config.dry_run:
             self.logger.info(
@@ -490,28 +724,41 @@ class PolymarketClient:
             return "DRY_RUN_ORDER"
 
         try:
-            # In production, you'd use:
-            # from py_clob_client.client import ClobClient
-            # from py_clob_client.clob_types import OrderArgs, OrderType
-            #
-            # order_args = OrderArgs(
-            #     price=signal.limit_price,
-            #     size=signal.size_dollars / signal.limit_price,  # shares
-            #     side=BUY,
-            #     token_id=signal.token_id,
-            # )
-            # signed_order = self.clob_client.create_order(order_args)
-            # resp = self.clob_client.post_order(signed_order, OrderType.GTC)
-            # return resp.get("orderID")
+            from py_clob_client.clob_types import OrderArgs, OrderType
+
+            if self.clob_client is None:
+                self.logger.error("  → Order FAILED: CLOB client is not initialized")
+                return None
+
+            token_id = signal.token_id
+            if not token_id:
+                self.logger.error(f"  → Order FAILED: missing token_id for {signal.side}")
+                return None
+
+            if signal.limit_price <= 0:
+                self.logger.error("  → Order FAILED: invalid limit price")
+                return None
 
             self.logger.info(
                 f"[LIVE] Placing {signal.side} on '{signal.bucket_label}' "
                 f"@ {signal.limit_price:.3f} for ${signal.size_dollars:.2f}"
             )
-            return None  # Replace with actual order placement
+
+            self.logger.info(f"  -> DEBUG token_id: '{token_id}' (len={len(str(token_id))})")
+
+            order_args = OrderArgs(
+                token_id=token_id,
+                price=signal.limit_price,
+                size=signal.size_dollars / signal.limit_price,
+                side="BUY",
+            )
+            signed_order = self.clob_client.create_order(order_args)
+            resp = self.clob_client.post_order(signed_order, OrderType.GTC)
+            self.logger.info(f"  → Order response: {resp}")
+            return resp.get("orderID") or resp.get("id")
 
         except Exception as e:
-            self.logger.error(f"Order placement failed: {e}")
+            self.logger.error(f"  → Order FAILED: {e}")
             return None
 
     def _parse_bucket_label(self, label: str) -> tuple[Optional[float], Optional[float]]:
@@ -612,7 +859,7 @@ class TradingEngine:
                     edge_cents=no_edge,
                     our_prob=1 - our_p,
                     market_prob=1 - market_p,
-                    token_id=bucket.token_id,
+                    token_id=bucket.no_token_id or bucket.token_id,
                 ))
 
         # Sort by edge (best first)
@@ -657,12 +904,113 @@ class WeatherTradingBot:
         self.probability = ProbabilityEngine(config)
         self.polymarket = PolymarketClient(config)
         self.trading = TradingEngine(config)
+        self.paper_logger = PaperTradeLogger()
         self.logger = logging.getLogger("WeatherBot")
+
+    def resolve_past_trades(self):
+        """Resolve past would-have-traded rows once their market is closed."""
+        today = datetime.now().date().isoformat()
+
+        with sqlite3.connect(self.paper_logger.db_path) as conn:
+            unresolved_dates = [
+                row[0]
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT target_date
+                    FROM trade_cycles
+                    WHERE would_have_traded = 1
+                      AND resolved_outcome IS NULL
+                      AND target_date < ?
+                    ORDER BY target_date
+                    """,
+                    (today,),
+                ).fetchall()
+            ]
+
+        if not unresolved_dates:
+            return
+
+        for target_date in unresolved_dates:
+            slug = f"highest-temperature-in-nyc-on-{target_date}"
+            try:
+                resp = requests.get(
+                    f"{self.config.gamma_host}/markets",
+                    params={"slug": slug},
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            except Exception as e:
+                self.logger.warning(f"Failed to fetch market for {target_date}: {e}")
+                continue
+
+            markets = payload if isinstance(payload, list) else [payload] if isinstance(payload, dict) else []
+            market = None
+            for m in markets:
+                if isinstance(m, dict) and m.get("slug") == slug:
+                    market = m
+                    break
+            if market is None and markets:
+                market = markets[0]
+
+            if not isinstance(market, dict) or not market.get("closed", False):
+                continue
+
+            outcomes = market.get("outcomes", [])
+            outcome_prices = market.get("outcomePrices", [])
+
+            if isinstance(outcomes, str):
+                try:
+                    outcomes = json.loads(outcomes)
+                except Exception:
+                    outcomes = []
+            if isinstance(outcome_prices, str):
+                try:
+                    outcome_prices = json.loads(outcome_prices)
+                except Exception:
+                    outcome_prices = []
+
+            if not isinstance(outcomes, list) or not isinstance(outcome_prices, list):
+                continue
+
+            winner = None
+            for label, price in zip(outcomes, outcome_prices):
+                try:
+                    if float(price) >= 0.999:
+                        winner = str(label)
+                        break
+                except Exception:
+                    continue
+
+            if not winner:
+                continue
+
+            resolved_at = datetime.utcnow().isoformat()
+            with sqlite3.connect(self.paper_logger.db_path) as conn:
+                conn.execute(
+                    """
+                    UPDATE trade_cycles
+                    SET resolved_outcome = ?,
+                        resolved_at = ?
+                    WHERE would_have_traded = 1
+                      AND resolved_outcome IS NULL
+                      AND target_date = ?
+                    """,
+                    (winner, resolved_at, target_date),
+                )
+                conn.commit()
+
+            self.logger.info(
+                f"Resolved past trades for {target_date}: winner={winner}"
+            )
 
     def run_cycle(self, target_date: Optional[str] = None):
         """Run one full analysis + trading cycle."""
         self.logger.info("=" * 60)
         self.logger.info(f"Starting trading cycle at {datetime.now().isoformat()}")
+
+        # Resolve past trade outcomes before new analysis
+        self.resolve_past_trades()
 
         # 1. Determine target date (tomorrow by default)
         if not target_date:
@@ -680,22 +1028,40 @@ class WeatherTradingBot:
             self.logger.error("No forecasts retrieved. Skipping cycle.")
             return
 
-        # 3. Find active Polymarket weather markets
-        markets = self.polymarket.find_active_weather_markets()
+        # 3. Find active Polymarket weather markets for the target date
+        # find_active_weather_markets expects a datetime object.
+        markets = self.polymarket.find_active_weather_markets(
+            datetime.strptime(target_date, "%Y-%m-%d")
+        )
         if not markets:
             self.logger.warning("No active NYC weather markets found.")
             return
 
         # 4. For each market, run analysis
+        # find_active_weather_markets returns flat bucket-market dicts annotated
+        # with event_slug and event_title.
+        today = datetime.now().date()
+        seen_event_slugs = set()
         for market in markets:
-            slug = market.get("slug", market.get("conditionId", ""))
-            question = market.get("question", "Unknown")
-            self.logger.info(f"\nAnalyzing: {question}")
+            slug = market.get("event_slug", "")
+            question = market.get("event_title", "Unknown")
 
-            # Check if this market matches our target date
-            # (You'd parse the date from the market question)
-            if target_date.split("-")[2] not in question:
+            # Each event appears once per bucket market; only analyse each event once
+            if slug in seen_event_slugs:
                 continue
+            seen_event_slugs.add(slug)
+
+            # Skip events whose date has already passed
+            end_date_str = market.get("endDate", "")
+            if end_date_str:
+                try:
+                    event_date = datetime.strptime(end_date_str[:10], "%Y-%m-%d").date()
+                    if event_date < today:
+                        self.logger.info(f"Skipping past market: {slug} (ended {end_date_str[:10]})")
+                        continue
+                except ValueError:
+                    pass
+            self.logger.info(f"\nAnalyzing: {question}")
 
             # 5. Get bucket structure and prices
             buckets = self.polymarket.get_market_buckets(slug)
@@ -713,7 +1079,16 @@ class WeatherTradingBot:
             # 8. Generate trade signals
             signals = self.trading.generate_signals(buckets, our_probs)
 
-            # 9. Execute trades
+            # 9. Log every bucket from this cycle to SQLite
+            self.paper_logger.log_cycle(
+                target_date=target_date,
+                market_question=question,
+                buckets=buckets,
+                our_probs=our_probs,
+                signals=signals,
+            )
+
+            # 10. Execute trades
             for signal in signals:
                 self._display_signal(signal)
                 order_id = self.polymarket.place_limit_order(signal)
@@ -781,6 +1156,7 @@ class WeatherTradingBot:
 # ─────────────────────────────────────────────
 
 def main():
+    load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
     parser = argparse.ArgumentParser(description="Polymarket Weather Trading Bot")
     parser.add_argument("--dry-run", action="store_true", default=True,
                         help="Log trades without executing (default: True)")
@@ -810,6 +1186,12 @@ def main():
         max_position_per_bucket=args.max_position,
         accuweather_api_key=os.getenv("ACCUWEATHER_API_KEY", ""),
         openweathermap_api_key=os.getenv("OPENWEATHERMAP_API_KEY", ""),
+        polymarket_api_key=os.getenv("POLYMARKET_API_KEY", ""),
+        polymarket_api_secret=os.getenv("POLYMARKET_API_SECRET", ""),
+        polymarket_api_passphrase=os.getenv("POLYMARKET_API_PASSPHRASE", ""),
+        polymarket_private_key=os.getenv("POLYMARKET_PRIVATE_KEY", ""),
+        polymarket_signature_type=int(os.getenv("POLYMARKET_SIGNATURE_TYPE", "1")),
+        polymarket_funder=os.getenv("POLYMARKET_FUNDER", ""),
     )
 
     if config.dry_run:

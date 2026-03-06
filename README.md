@@ -49,7 +49,7 @@ cp .env.template .env
 ### 3. Run in dry-run mode (recommended first)
 
 ```bash
-python weather_trading_bot.py --dry-run --once
+python weather_trading_bot_nyc.py --dry-run --once
 ```
 
 This will:
@@ -61,7 +61,7 @@ This will:
 ### 4. Run live
 
 ```bash
-python weather_trading_bot.py --live
+python weather_trading_bot_nyc.py --live
 ```
 
 ## Configuration
