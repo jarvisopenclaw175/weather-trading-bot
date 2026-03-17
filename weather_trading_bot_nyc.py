@@ -41,7 +41,7 @@ import requests
 import numpy as np
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Any
 from scipy.stats import norm
 from dotenv import load_dotenv
 
@@ -133,6 +133,31 @@ class TradeSignal:
     our_prob: float      # Our estimated probability
     market_prob: float   # Market implied probability
     token_id: str
+
+
+@dataclass
+class LivePosition:
+    """Best-effort reconstruction of a live position from filled trades."""
+    token_id: str
+    size: float
+    average_price: float
+    notional: float
+    trade_count: int
+    market: Optional[str] = None
+    outcome: Optional[str] = None
+    title: Optional[str] = None
+
+
+@dataclass
+class PortfolioSnapshot:
+    """Live trading state synced from Polymarket before a cycle starts."""
+    synced_at: str
+    trading_address: Optional[str]
+    positions: list[LivePosition] = field(default_factory=list)
+    open_orders: list[dict[str, Any]] = field(default_factory=list)
+    total_position_notional: float = 0.0
+    total_open_order_notional: float = 0.0
+    sync_warnings: list[str] = field(default_factory=list)
 
 
 # ─────────────────────────────────────────────
@@ -710,6 +735,161 @@ class PolymarketClient:
             self.logger.warning(f"Orderbook fetch failed for {token_id}: {e}")
             return {}
 
+    def sync_portfolio(self) -> PortfolioSnapshot:
+        """
+        Best-effort live-state reconciliation.
+
+        We reconstruct current positions from filled trade history and capture
+        any currently open orders. This gives the bot a startup/cycle snapshot
+        of what it already has on the book before making new decisions.
+        """
+        snapshot = PortfolioSnapshot(
+            synced_at=datetime.utcnow().isoformat(),
+            trading_address=None,
+        )
+
+        if self.config.dry_run:
+            snapshot.sync_warnings.append("dry_run_mode")
+            return snapshot
+
+        if self.clob_client is None:
+            raise RuntimeError("CLOB client is not initialized; cannot sync live portfolio state")
+
+        try:
+            from py_clob_client.clob_types import TradeParams
+
+            trading_address = (self.config.polymarket_funder or "").strip()
+            if not trading_address:
+                trading_address = self.clob_client.get_address()
+            snapshot.trading_address = trading_address
+
+            raw_trades = self.clob_client.get_trades(TradeParams(maker_address=trading_address))
+            snapshot.positions = self._positions_from_trades(raw_trades)
+            snapshot.total_position_notional = round(
+                sum(p.notional for p in snapshot.positions), 2
+            )
+        except Exception as e:
+            raise RuntimeError(f"portfolio position sync failed: {e}") from e
+
+        try:
+            raw_orders = self.clob_client.get_orders()
+            snapshot.open_orders = raw_orders if isinstance(raw_orders, list) else []
+            snapshot.total_open_order_notional = round(
+                sum(self._order_notional(o) for o in snapshot.open_orders), 2
+            )
+        except Exception as e:
+            snapshot.sync_warnings.append(f"open_orders_sync_failed: {e}")
+
+        return snapshot
+
+    def _positions_from_trades(self, raw_trades: list[dict[str, Any]]) -> list[LivePosition]:
+        """Reconstruct current positive token balances from filled trade history."""
+        aggregates: dict[str, dict[str, Any]] = {}
+
+        for trade in raw_trades or []:
+            if not isinstance(trade, dict):
+                continue
+
+            status = str(
+                trade.get("status")
+                or trade.get("state")
+                or trade.get("trade_status")
+                or ""
+            ).lower()
+            if status and status not in {"matched", "confirmed", "filled", "complete", "completed"}:
+                continue
+
+            token_id = str(
+                trade.get("asset_id")
+                or trade.get("assetId")
+                or trade.get("token_id")
+                or trade.get("tokenId")
+                or ""
+            ).strip()
+            if not token_id:
+                continue
+
+            side = str(trade.get("side") or trade.get("maker_side") or "BUY").upper()
+            size = self._to_float(
+                trade.get("size")
+                or trade.get("filled_size")
+                or trade.get("filledSize")
+                or trade.get("amount")
+                or trade.get("original_size")
+                or trade.get("originalSize")
+            )
+            price = self._to_float(
+                trade.get("price")
+                or trade.get("matched_price")
+                or trade.get("matchedPrice")
+                or trade.get("execution_price")
+                or trade.get("executionPrice")
+            )
+            if size <= 0:
+                continue
+
+            signed_size = size if side == "BUY" else -size
+            rec = aggregates.setdefault(token_id, {
+                "size": 0.0,
+                "notional": 0.0,
+                "buy_notional": 0.0,
+                "buy_size": 0.0,
+                "trade_count": 0,
+                "market": trade.get("market") or trade.get("market_slug") or trade.get("slug"),
+                "outcome": trade.get("outcome") or trade.get("sideName") or trade.get("title"),
+                "title": trade.get("title") or trade.get("question"),
+            })
+            rec["size"] += signed_size
+            rec["notional"] += signed_size * price
+            rec["trade_count"] += 1
+            if side == "BUY":
+                rec["buy_notional"] += size * price
+                rec["buy_size"] += size
+            if not rec.get("market"):
+                rec["market"] = trade.get("market") or trade.get("market_slug") or trade.get("slug")
+            if not rec.get("outcome"):
+                rec["outcome"] = trade.get("outcome") or trade.get("sideName") or trade.get("title")
+            if not rec.get("title"):
+                rec["title"] = trade.get("title") or trade.get("question")
+
+        positions = []
+        for token_id, rec in aggregates.items():
+            if rec["size"] <= 0:
+                continue
+            avg_price = rec["buy_notional"] / rec["buy_size"] if rec["buy_size"] > 0 else 0.0
+            positions.append(LivePosition(
+                token_id=token_id,
+                size=round(rec["size"], 6),
+                average_price=round(avg_price, 6),
+                notional=round(max(rec["notional"], 0.0), 2),
+                trade_count=rec["trade_count"],
+                market=rec.get("market"),
+                outcome=rec.get("outcome"),
+                title=rec.get("title"),
+            ))
+
+        positions.sort(key=lambda p: p.notional, reverse=True)
+        return positions
+
+    def _order_notional(self, order: dict[str, Any]) -> float:
+        size = self._to_float(
+            order.get("size")
+            or order.get("original_size")
+            or order.get("originalSize")
+            or order.get("remaining_size")
+            or order.get("remainingSize")
+        )
+        price = self._to_float(order.get("price") or order.get("initial_price") or order.get("initialPrice"))
+        return round(size * price, 6) if size > 0 and price > 0 else 0.0
+
+    def _to_float(self, value: Any) -> float:
+        try:
+            if value is None or value == "":
+                return 0.0
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
     def place_limit_order(self, signal: TradeSignal) -> Optional[str]:
         """
         Place a limit order via the CLOB API.
@@ -900,12 +1080,55 @@ class WeatherTradingBot:
 
     def __init__(self, config: BotConfig):
         self.config = config
+        self.logger = logging.getLogger("WeatherBot")
         self.weather = WeatherAggregator(config)
         self.probability = ProbabilityEngine(config)
         self.polymarket = PolymarketClient(config)
         self.trading = TradingEngine(config)
         self.paper_logger = PaperTradeLogger()
-        self.logger = logging.getLogger("WeatherBot")
+        self.portfolio_snapshot = PortfolioSnapshot(
+            synced_at=datetime.utcnow().isoformat(),
+            trading_address=None,
+            sync_warnings=["not_synced_yet"],
+        )
+
+        if not self.config.dry_run:
+            self.refresh_live_state(strict=True, context="startup")
+
+    def refresh_live_state(self, strict: bool = False, context: str = "cycle") -> PortfolioSnapshot:
+        """Refresh and log best-effort live portfolio state."""
+        try:
+            snapshot = self.polymarket.sync_portfolio()
+            self.portfolio_snapshot = snapshot
+        except Exception as e:
+            msg = f"Live portfolio sync failed during {context}: {e}"
+            if strict and not self.config.dry_run:
+                raise RuntimeError(msg) from e
+            self.logger.warning(msg)
+            return self.portfolio_snapshot
+
+        self.logger.info(
+            f"Live state sync ({context}): positions={len(snapshot.positions)} "
+            f"open_orders={len(snapshot.open_orders)} "
+            f"position_notional=${snapshot.total_position_notional:.2f} "
+            f"open_order_notional=${snapshot.total_open_order_notional:.2f}"
+        )
+        if snapshot.trading_address:
+            self.logger.info(f"Trading address: {snapshot.trading_address}")
+
+        if snapshot.sync_warnings:
+            self.logger.warning("Live state sync warnings: " + "; ".join(snapshot.sync_warnings))
+
+        for pos in snapshot.positions[:10]:
+            label = pos.title or pos.outcome or pos.market or pos.token_id
+            self.logger.info(
+                f"  POSITION {label} | token={pos.token_id} | size={pos.size:.4f} "
+                f"| avg={pos.average_price:.4f} | notional=${pos.notional:.2f}"
+            )
+        if len(snapshot.positions) > 10:
+            self.logger.info(f"  ... and {len(snapshot.positions) - 10} more live positions")
+
+        return snapshot
 
     def resolve_past_trades(self):
         """Resolve past would-have-traded rows once their market is closed."""
@@ -1011,6 +1234,10 @@ class WeatherTradingBot:
 
         # Resolve past trade outcomes before new analysis
         self.resolve_past_trades()
+
+        # Sync live portfolio state before making any new decisions.
+        if not self.config.dry_run:
+            self.refresh_live_state(strict=True, context="cycle")
 
         # 1. Determine target date (tomorrow by default)
         if not target_date:
